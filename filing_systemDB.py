@@ -2,26 +2,23 @@
 # VSS_Filing_System DataBase
 
 import os
-import streamlit as st
-import psycopg2
-from psycopg2.extras import DictCursor
 from contextlib import contextmanager
+import psycopg2
+import streamlit as st
+from psycopg2.extras import DictCursor
 
-# Connecting to Supabase using Streamlit Secrets
 def get_connection():
-    # Uses st.secrets. If running locally next time or for testing, change to .streamlit/secrets.toml
     try:
         db_url = st.secrets["SUPABASE_DB_URL"]
     except Exception:
         db_url = os.environ.get("SUPABASE_DB_URL")
-        
+
     if not db_url:
         raise ValueError("SUPABASE_DB_URL not found in secrets or environment variables.")
-        
+
     return psycopg2.connect(db_url)
 
 SCHEMA = """
--- PostgreSQL uses SERIAL instead of AUTOINCREMENT
 CREATE TABLE IF NOT EXISTS company (
     company_id        SERIAL PRIMARY KEY,
     name              TEXT NOT NULL,
@@ -68,16 +65,6 @@ CREATE TABLE IF NOT EXISTS document (
 CREATE INDEX IF NOT EXISTS idx_doc_company   ON document(company_id);
 CREATE INDEX IF NOT EXISTS idx_doc_subfolder ON document(subfolder_id);
 CREATE INDEX IF NOT EXISTS idx_doc_date      ON document(doc_date);
-
-CREATE OR REPLACE VIEW vw_document_register AS
-SELECT d.document_id, c.filing_code, c.name AS company_name,
-       s.code AS subfolder_code, s.description AS subfolder_name,
-       d.title, d.file_name, d.file_path, d.doc_date,
-       u.full_name AS filed_by, d.status, d.created_at
-FROM document d
-JOIN company  c ON c.company_id  = d.company_id
-JOIN subfolder s ON s.subfolder_id = d.subfolder_id
-JOIN app_user u ON u.user_id     = d.filed_by;
 """
 
 COMPANIES = [
@@ -107,7 +94,6 @@ SUBFOLDERS = [
     ("15", "Legal - Disputes, litigation and legal agreements", 15),
     ("16", "Archives - Completed contracts and previous financial years", 16),
 ]
-# ---------------------------------------------------------------
 
 @contextmanager
 def get_conn():
@@ -117,25 +103,40 @@ def get_conn():
     finally:
         conn.close()
 
+
 def bootstrap():
+    """
+    Idempotent schema creation + seed data. Intended to be called ONCE at
+    deployment, not on every page load. The app should call this only when
+    FILING_BOOTSTRAP=1 is set (see app changes).
+    """
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(SCHEMA)
-            
-            # Check if companies exist
             cur.execute("SELECT COUNT(*) FROM company")
             if cur.fetchone()[0] == 0:
                 for comp in COMPANIES:
-                    cur.execute("INSERT INTO company(name,filing_code,business_activity) VALUES (%s,%s,%s)", comp)
-            
-            # Upsert subfolders
+                    cur.execute(
+                        "INSERT INTO company(name,filing_code,business_activity) VALUES (%s,%s,%s)",
+                        comp,
+                    )
             for sub in SUBFOLDERS:
-                cur.execute("""
-                    INSERT INTO subfolder(code, description, sort_order) VALUES (%s, %s, %s)
-                    ON CONFLICT (code) DO UPDATE SET description = EXCLUDED.description, sort_order = EXCLUDED.sort_order
-                """, sub)
-            
+                cur.execute(
+                    """
+                    INSERT INTO subfolder(code, description, sort_order)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (code) DO UPDATE
+                       SET description = EXCLUDED.description,
+                           sort_order  = EXCLUDED.sort_order
+                    """,
+                    sub,
+                )
             conn.commit()
+
+
+# --------------------------------------------------------------------------
+# Lookups
+# --------------------------------------------------------------------------
 
 def get_companies():
     with get_conn() as c:
@@ -143,11 +144,13 @@ def get_companies():
             cur.execute("SELECT * FROM company WHERE is_active=1 ORDER BY filing_code")
             return cur.fetchall()
 
+
 def get_subfolders():
     with get_conn() as c:
         with c.cursor(cursor_factory=DictCursor) as cur:
             cur.execute("SELECT * FROM subfolder ORDER BY sort_order")
             return cur.fetchall()
+
 
 def get_users():
     with get_conn() as c:
@@ -155,11 +158,16 @@ def get_users():
             cur.execute("SELECT * FROM app_user WHERE is_active=1 ORDER BY full_name")
             return cur.fetchall()
 
+
 def get_user_by_email(email: str):
     with get_conn() as c:
         with c.cursor(cursor_factory=DictCursor) as cur:
-            cur.execute("SELECT * FROM app_user WHERE lower(email)=%s AND is_active=1", (email.strip().lower(),))
+            cur.execute(
+                "SELECT * FROM app_user WHERE lower(email)=%s AND is_active=1",
+                (email.strip().lower(),),
+            )
             return cur.fetchone()
+
 
 def add_user(full_name: str, email: str, role: str = "FILER"):
     full_name = full_name.strip()
@@ -169,45 +177,131 @@ def add_user(full_name: str, email: str, role: str = "FILER"):
     if role not in {"ADMIN", "FILER", "VIEWER"}:
         raise ValueError("role must be ADMIN, FILER, or VIEWER")
 
-    bootstrap()
     with get_conn() as c:
         with c.cursor() as cur:
             cur.execute(
-                "INSERT INTO app_user(full_name,email,role) VALUES (%s,%s,%s) RETURNING user_id", 
-                (full_name, email, role)
+                "INSERT INTO app_user(full_name,email,role) VALUES (%s,%s,%s) RETURNING user_id",
+                (full_name, email, role),
             )
             user_id = cur.fetchone()[0]
             c.commit()
             return user_id
 
-def insert_document(company_id, subfolder_id, filed_by, title, file_name, file_path, doc_date, notes):
+
+# --------------------------------------------------------------------------
+# Versioning + insertING
+# --------------------------------------------------------------------------
+
+def next_document_version(company_id: int, subfolder_id: int, title: str, doc_date: str) -> int:
+    """
+    Return the next version number for a (company, subfolder, title, date)
+    tuple. Returns 1 for the first filing, 2 for a re-file, etc.
+    """
     with get_conn() as c:
         with c.cursor() as cur:
-            cur.execute("""
-                INSERT INTO document (company_id, subfolder_id, filed_by, title, file_name, file_path, doc_date, notes)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING document_id
-            """, (company_id, subfolder_id, filed_by, title, file_name, file_path, doc_date, notes))
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(version), 0) + 1
+                FROM document
+                WHERE company_id=%s AND subfolder_id=%s
+                  AND title=%s AND doc_date=%s
+                  AND deleted_at IS NULL
+                """,
+                (company_id, subfolder_id, title, doc_date),
+            )
+            return cur.fetchone()[0]
+
+
+def insert_document(
+    company_id,
+    subfolder_id,
+    filed_by,
+    title,
+    file_name,
+    file_path,
+    doc_date,
+    notes,
+    *,
+    version: int = 1,
+    file_hash: str | None = None,
+    retention_until=None,
+    retention_basis: str | None = None,
+):
+    with get_conn() as c:
+        with c.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO document
+                    (company_id, subfolder_id, filed_by, title, file_name,
+                     file_path, doc_date, notes, version, file_hash,
+                     retention_until, retention_basis)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                RETURNING document_id
+                """,
+                (company_id, subfolder_id, filed_by, title, file_name,
+                 file_path, doc_date, notes, version, file_hash,
+                 retention_until, retention_basis),
+            )
             doc_id = cur.fetchone()[0]
             c.commit()
             return doc_id
 
+
+def soft_delete_document(document_id: int, deleted_by: int) -> None:
+    """Mark a document as deleted without removing the row or storage object."""
+    with get_conn() as c:
+        with c.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE document
+                   SET deleted_at = CURRENT_TIMESTAMP,
+                       deleted_by = %s,
+                       status     = 'ARCHIVED',
+                       updated_at = CURRENT_TIMESTAMP
+                 WHERE document_id = %s
+                   AND deleted_at IS NULL
+                """,
+                (deleted_by, document_id),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"document {document_id} not found or already deleted")
+            c.commit()
+
+
 def path_exists(file_path: str) -> bool:
     with get_conn() as c:
         with c.cursor() as cur:
-            cur.execute("SELECT 1 FROM document WHERE file_path=%s", (file_path,))
+            cur.execute(
+                "SELECT 1 FROM document WHERE file_path=%s AND deleted_at IS NULL",
+                (file_path,),
+            )
             return cur.fetchone() is not None
 
+
+# --------------------------------------------------------------------------
+# Register (SQL-filtered, index-backed)
+# --------------------------------------------------------------------------
+
 def fetch_register(company_code=None, subfolder_code=None, status=None, search=None):
+    clauses, params = ["deleted_at IS NULL"], []
+
+    if company_code:
+        clauses.append("filing_code = %s")
+        params.append(company_code)
+    if subfolder_code:
+        clauses.append("subfolder_code = %s")
+        params.append(subfolder_code)
+    if status:
+        clauses.append("status = %s")
+        params.append(status)
+    if search:
+        clauses.append("(title ILIKE %s OR file_name ILIKE %s)")
+        params.extend([f"%{search}%", f"%{search}%"])
+
+    where = "WHERE " + " AND ".join(clauses)
+    sql = f"SELECT * FROM vw_document_register {where} ORDER BY doc_date DESC, document_id DESC"
+
     with get_conn() as c:
         with c.cursor(cursor_factory=DictCursor) as cur:
-            cur.execute("SELECT * FROM vw_document_register")
-            data = cur.fetchall()
-    
-    out = []
-    for r in data:
-        if company_code and r["filing_code"] != company_code: continue
-        if subfolder_code and r["subfolder_code"] != subfolder_code: continue
-        if status and r["status"] != status: continue
-        if search and search.lower() not in (r["title"] + r["file_name"]).lower(): continue
-        out.append(r)
-    return out
+            cur.execute(sql, params)
+            return cur.fetchall()

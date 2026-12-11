@@ -2,6 +2,8 @@
 # VSS_Filing_System Application
 
 import logging
+import hashlib
+import os
 from datetime import date
 import streamlit as st
 import pandas as pd
@@ -21,7 +23,8 @@ BUCKET_NAME = "filing_documents"
 
 # --- 2. Database Bootstrap ---
 # This creates the tables in Supabase if they don't exist
-db.bootstrap()
+if os.environ.get("FILING_BOOTSTRAP") == "1":
+    db.bootstrap()
 
 # --- 3. Real Authentication (Google Login) ---
 if not st.user.is_logged_in:
@@ -97,11 +100,18 @@ if page == "🗂️ File a document":
     # Live filename preview
     if title and uploaded:
         ext = uploaded.name.rsplit(".", 1)[-1] if "." in uploaded.name else "bin"
-        preview = build_filename(company["filing_code"], subfolder["code"], title, doc_date, ext)
-        
+        preview_version = db.next_document_version(
+            company["company_id"], subfolder["subfolder_id"],
+            title.strip(), doc_date.isoformat(),
+        )
+        preview = build_filename(
+            company["filing_code"], subfolder["code"],
+            title, doc_date, ext, version=preview_version,
+        )
+
         folder_name = subfolder["description"].split(" - ")[0].strip()
         folder_name = f'{subfolder["code"]} - {folder_name}'
-        
+
         cloud_path = f'{company["filing_code"]}/{folder_name}/{preview}'
         st.info(f"**Canonical filename:** `{preview}`\n\n**Destination:** `{cloud_path}`")
 
@@ -109,38 +119,68 @@ if page == "🗂️ File a document":
     disabled = not (title and uploaded)
     if st.button("✅ Save to filing system", type="primary", disabled=disabled):
         ext = uploaded.name.rsplit(".", 1)[-1]
-        canonical = build_filename(company["filing_code"], subfolder["code"], title, doc_date, ext)
-        
+        raw = uploaded.getvalue()
+        file_hash = hashlib.sha256(raw).hexdigest()
+
+        # Version: ask the DB what version this filing should be
+        version = db.next_document_version(
+            company["company_id"], subfolder["subfolder_id"],
+            title.strip(), doc_date.isoformat(),
+        )
+
+        canonical = build_filename(
+            company["filing_code"], subfolder["code"],
+            title, doc_date, ext, version=version,
+        )
+
         folder_name = subfolder["description"].split(" - ")[0].strip()
         folder_name = f'{subfolder["code"]} - {folder_name}'
         cloud_path = f'{company["filing_code"]}/{folder_name}/{canonical}'
 
+        # POPIA: retention anchor. Default 7 years from doc_date unless overridden.
+        # Guard against 29 February -> non-leap target year.
         try:
-            # Uploading to Supabase Storage
+            retention_until = doc_date.replace(year=doc_date.year + 7).isoformat()
+        except ValueError:
+            retention_until = doc_date.replace(year=doc_date.year + 7, day=28).isoformat()
+        retention_basis = "Internal default: 7 years from document date"
+
+        try:
             supabase.storage.from_(BUCKET_NAME).upload(
                 path=cloud_path,
-                file=uploaded.getvalue(),
-                file_options={"content-type": uploaded.type}
+                file=raw,
+                file_options={"content-type": uploaded.type},
             )
 
-            # Saving to Database
             doc_id = db.insert_document(
                 company_id=company["company_id"],
                 subfolder_id=subfolder["subfolder_id"],
                 filed_by=current_user["user_id"],
-                title=title,
+                title=title.strip(),
                 file_name=canonical,
                 file_path=cloud_path,
                 doc_date=doc_date.isoformat(),
                 notes=notes,
+                version=version,
+                file_hash=file_hash,
+                retention_until=retention_until,
+                retention_basis=retention_basis,
             )
-            
-            st.success(f"Filed as document #{doc_id}: `{canonical}`")
+
+            st.success(
+                f"Filed as document #{doc_id} (v{version}): `{canonical}`\n\n"
+                f"SHA-256: `{file_hash[:16]}…`"
+            )
             st.balloons()
-            
+
         except Exception as e:
-            if "Duplicate" in str(e) or "already exists" in str(e):
-                st.error("File already exists in cloud storage. Not saved.")
+            msg = str(e)
+            if "Duplicate" in msg or "already exists" in msg:
+                st.error(
+                    "A file with this exact name already exists in storage. "
+                    "This should be rare now that versioning is enabled — "
+                    "reload the page and try again."
+                )
             else:
                 st.error(f"Upload failed: {e}")
 
@@ -175,7 +215,11 @@ elif page == "📑 Document register":
     else:
         # Shows the Table ---
         df = pd.DataFrame([dict(r) for r in rows])
-        cols = ["filing_code", "subfolder_code", "title", "doc_date", "status", "filed_by", "file_name", "subfolder_name"]
+        cols = [
+            "filing_code", "subfolder_code", "title", "doc_date",
+            "version", "status", "filed_by", "file_name",
+            "file_hash", "subfolder_name", ]
+        
         df = df[[c for c in cols if c in df.columns] + [c for c in df.columns if c not in cols]]
         st.dataframe(df, use_container_width=True, hide_index=True)
         st.download_button("⬇️ Export Register as CSV", df.to_csv(index=False), "document_register.csv", "text/csv")
@@ -203,8 +247,8 @@ elif page == "📑 Document register":
             # Generates the secure link
             try:
                 signed_url_response = supabase.storage.from_(BUCKET_NAME).create_signed_url(
-                    path=selected_doc["file_path"], 
-                    expires_in=60
+                    path=selected_doc["file_path"],
+                    expires_in=600
                 )
                 download_url = signed_url_response.get("signedURL")
                 

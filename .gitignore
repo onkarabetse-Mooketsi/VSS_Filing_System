@@ -6,3 +6,7 @@ __pycache__/
 *.db-wal
 storage/
 backups/
+.env
+*.dump
+
+.mcp.json

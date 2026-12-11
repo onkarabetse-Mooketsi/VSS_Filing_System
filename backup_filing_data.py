@@ -1,53 +1,110 @@
+# AUTHOR: ONKARABETSE MOOKETSI
+# VSS_Filing_System — Production backup (Postgres + Supabase Storage)
+
+from dotenv import load_dotenv
+load_dotenv()
+
+import hashlib
+import json
 import os
-import sqlite3
-import zipfile
-from contextlib import closing
+import shutil
+import subprocess
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-import filing_systemDB as db
+import boto3
+from botocore.config import Config
+
+DB_URL = os.environ["SUPABASE_DB_URL"]
+SUPABASE_S3_ENDPOINT = os.environ["SUPABASE_S3_ENDPOINT"]
+SUPABASE_S3_KEY = os.environ["SUPABASE_S3_KEY"]
+SUPABASE_S3_SECRET = os.environ["SUPABASE_S3_SECRET"]
+BUCKET = os.environ.get("FILING_BUCKET", "filing_documents")
+BACKUP_DIR = Path(os.environ["FILING_BACKUP_DIR"]).expanduser().resolve()
+OFFSITE_BUCKET = os.environ["FILING_OFFSITE_BUCKET"]
+RETAIN_DAILY = int(os.environ.get("FILING_RETAIN_DAILY", "30"))
+
+PG_DUMP = shutil.which("pg_dump") or r"C:\Program Files\PostgreSQL\17\bin\pg_dump.exe"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _dump_database(out_path: Path) -> None:
+    cmd = [
+        PG_DUMP, "--format=custom", "--no-owner", "--no-privileges",
+        "--file", str(out_path), DB_URL,
+    ]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"pg_dump failed (exit {e.returncode}):\n{e.stderr}") from e
+
+
+def _sync_storage(manifest: dict, dest_dir: Path) -> None:
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=SUPABASE_S3_ENDPOINT,
+        aws_access_key_id=SUPABASE_S3_KEY,
+        aws_secret_access_key=SUPABASE_S3_SECRET,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=BUCKET):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            local = dest_dir / key
+            local.parent.mkdir(parents=True, exist_ok=True)
+            s3.download_file(BUCKET, key, str(local))
+            manifest["objects"][key] = {"size": obj["Size"], "sha256": _sha256(local)}
+
+
+def _rotate() -> None:
+    archives = sorted(BACKUP_DIR.glob("filing-backup-*"), reverse=True)
+    for old in archives[RETAIN_DAILY:]:
+        if old.is_dir():
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            old.unlink(missing_ok=True)
 
 
 def create_backup() -> Path:
-    backup_dir_value = os.environ.get("FILING_BACKUP_DIR")
-    if not backup_dir_value:
-        raise RuntimeError("Set FILING_BACKUP_DIR to a separate, durable backup location.")
-    if not db.DB_PATH.is_file():
-        raise FileNotFoundError(f"Filing database does not exist: {db.DB_PATH}")
-
-    backup_dir = Path(backup_dir_value).expanduser().resolve()
-    if backup_dir == db.DATA_DIR or db.DATA_DIR in backup_dir.parents:
-        raise ValueError("FILING_BACKUP_DIR must be outside FILING_DATA_DIR.")
-    backup_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    database_snapshot = backup_dir / f".filing-{timestamp}.sqlite"
-    #archive_temp = backup_dir / f".filing-backup-{timestamp}.zip.tmp"
-    archive_temp = backup_dir / f".filing-backup-{timestamp}.tmp.zip"
-    archive_path = backup_dir / f"filing-backup-{timestamp}.zip"
-
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    workdir = Path(tempfile.mkdtemp(prefix="vss-backup-"))
     try:
-        with closing(sqlite3.connect(db.DB_PATH)) as source:
-            with closing(sqlite3.connect(database_snapshot)) as snapshot:
-                source.backup(snapshot)
+        dump = workdir / "filing.dump"
+        _dump_database(dump)
 
-        with zipfile.ZipFile(archive_temp, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(database_snapshot, "filing.db")
-            storage = db.DATA_DIR / "storage"
-            if storage.is_dir():
-                for file_path in storage.rglob("*"):
-                    if file_path.is_file():
-                        archive.write(
-                            file_path,
-                            (Path("storage") / file_path.relative_to(storage)).as_posix(),
-                        )
+        storage_dir = workdir / "storage"
+        storage_dir.mkdir()
 
-        os.replace(archive_temp, archive_path)
-        return archive_path
+        manifest = {
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "database": {"file": "filing.dump", "sha256": _sha256(dump)},
+            "objects": {},
+        }
+        _sync_storage(manifest, storage_dir)
+        (workdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+        archive = BACKUP_DIR / f"filing-backup-{ts}"
+        archive.mkdir()
+        shutil.copy2(dump, archive / "filing.dump")
+        shutil.copy2(workdir / "manifest.json", archive / "manifest.json")
+        shutil.copytree(storage_dir, archive / "storage", dirs_exist_ok=True)
+
+        _rotate()
+        return archive
     finally:
-        database_snapshot.unlink(missing_ok=True)
-        archive_temp.unlink(missing_ok=True)
+        shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    print(f"Created backup: {create_backup()}")
+    path = create_backup()
+    print(f"Created backup: {path}")
